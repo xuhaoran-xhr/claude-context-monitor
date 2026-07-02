@@ -1713,6 +1713,9 @@ class PanelProvider implements vscode.WebviewViewProvider {
       const skillName = skillCard.getAttribute('data-name');
       const btn = e.target.closest('[data-act]');
       const act = btn && btn.getAttribute('data-act');
+      const interactiveSkillTarget = e.target.closest(
+        '.skill-note-editor, input, textarea, select, button, a, [contenteditable="true"]'
+      );
 
       if (act === 'copyCmd') {
         const cmd = '/' + skillName;
@@ -1767,6 +1770,9 @@ class PanelProvider implements vscode.WebviewViewProvider {
         }
         return;
       } else if (!act) {
+        if (interactiveSkillTarget) {
+          return;
+        }
         // 点击卡片本身（非按钮）：切换展开/折叠
         skillExpanded[skillName] = !skillExpanded[skillName];
         renderSkills();
