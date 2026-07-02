@@ -16,6 +16,8 @@ let pollTimer: NodeJS.Timeout | undefined;
 let watchDebounce: NodeJS.Timeout | undefined; // fs.watch 高频回调防抖
 let watchedDir: string | undefined; // 当前监听的 projects 子目录
 let panelProvider: PanelProvider | undefined; // 会话面板（活动栏 + 资源管理器兜底）
+let translationWatcher: fs.FSWatcher | undefined; // 监听 skill-translations.json 变化
+let translationDebounce: NodeJS.Timeout | undefined; // 翻译文件变化防抖
 // transcript 解析结果缓存：key=文件路径，按 mtimeMs 失效。多数 refresh 时文件未变，直接命中缓存，避免重复全量解析大文件。
 const parseCache = new Map<string, { mtimeMs: number; result: ParsedTranscript | undefined }>();
 // 持久化状态（globalState 镜像，activate 时载入）。
@@ -24,6 +26,9 @@ let limitOverrides: Record<string, number> = {}; // 每会话上下文上限覆�
 let storage: vscode.Memento | undefined; // context.globalState
 let skillNotes: Record<string, string> = {}; // skill 名称 -> 用户备注
 let pinnedSkills: Set<string> = new Set(); // 已置顶的 skill 名称
+let customTags: string[] = []; // 用户自建标签（有序）
+let tagMembers: Record<string, string[]> = {}; // 标签名 -> 该标签包含的 skill 名称数组
+let customMembers: string[] = []; // 手动纳入内置「自定义」分类的 skill（通常是官方/第三方来源）
 
 interface Usage {
   model: string;
@@ -62,11 +67,16 @@ interface SessionBrief {
 interface SkillMeta {
   name: string;
   description: string;
-  isOfficial: boolean; // 是否官方 skill
+  isOfficial: boolean; // 是否来自插件目录（官方或第三方，非用户自定义）
+  source: SkillSource; // 来源分类：用户自定义 / 官方 / 第三方
   path: string; // 文件路径
   userNote?: string; // 用户自定义备注
   pinned?: boolean; // 是否置顶
+  translation?: string; // 中文翻译（来自 skill-translations.json，若有）
 }
+
+// skill 来源分类：user=用户/项目自定义，official=Anthropic 官方 marketplace，thirdparty=第三方 marketplace
+type SkillSource = 'user' | 'official' | 'thirdparty';
 
 function claudeDir(): string {
   return path.join(os.homedir(), '.claude');
@@ -580,6 +590,11 @@ function persistSkillNotes(): void {
 function persistPinnedSkills(): void {
   storage?.update('pinnedSkills', [...pinnedSkills]);
 }
+function persistCustomTags(): void {
+  storage?.update('customTags', customTags);
+  storage?.update('tagMembers', tagMembers);
+  storage?.update('customMembers', customMembers);
+}
 
 // 剥离会话记录里常见的系统注入噪声（hook/提醒块），导出对话时不需要。
 function stripNoise(s: string): string {
@@ -604,6 +619,67 @@ function parseSkillMeta(content: string): { name: string; description: string } 
   };
 }
 
+// 读取 known_marketplaces.json，返回 marketplace 目录名 -> 仓库 owner（小写）。
+// 用于区分官方（owner=anthropics）与第三方 marketplace。
+function readMarketplaceOwners(): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    const file = path.join(claudeDir(), 'plugins', 'known_marketplaces.json');
+    const obj = JSON.parse(fs.readFileSync(file, { encoding: 'utf8' }));
+    if (obj && typeof obj === 'object') {
+      for (const name of Object.keys(obj)) {
+        const repo = obj[name] && obj[name].source && obj[name].source.repo;
+        if (typeof repo === 'string' && repo.includes('/')) {
+          out[name] = repo.split('/')[0].toLowerCase();
+        }
+      }
+    }
+  } catch (_e) {
+    // 文件缺失或格式错误：退回启发式判定
+  }
+  return out;
+}
+
+// 判定某 marketplace 目录属于官方还是第三方。
+// 优先用 known_marketplaces.json 的 owner；缺失时按目录名启发式兜底。
+function classifyMarketplace(dirName: string, owners: Record<string, string>): SkillSource {
+  const owner = owners[dirName];
+  if (owner) {
+    return owner === 'anthropics' ? 'official' : 'thirdparty';
+  }
+  // 兜底：官方源的目录名包含 claude-plugins-official，或以 anthropics- 开头
+  if (/claude-plugins-official/.test(dirName) || /^anthropics[-/]/.test(dirName)) {
+    return 'official';
+  }
+  return 'thirdparty';
+}
+
+// 翻译缓存文件：Agent 翻译后写入，扩展读取以展示中文描述。
+// 结构：{ "<skillName>": "<中文翻译>" }
+function translationsFilePath(): string {
+  return path.join(claudeDir(), 'skill-translations.json');
+}
+
+// 读取翻译缓存；文件不存在或格式非法时返回空对象（容错，不抛异常）。
+function readSkillTranslations(): Record<string, string> {
+  try {
+    const raw = fs.readFileSync(translationsFilePath(), { encoding: 'utf8' });
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      const out: Record<string, string> = {};
+      for (const k of Object.keys(obj)) {
+        if (typeof obj[k] === 'string' && obj[k].trim()) {
+          out[k] = obj[k];
+        }
+      }
+      return out;
+    }
+  } catch (_e) {
+    // 文件不存在或 JSON 解析失败：视为无翻译
+  }
+  return {};
+}
+
 // 读取所有 skills（用户全局 + 项目级 + 官方）
 function readSkills(): SkillMeta[] {
   const skills: SkillMeta[] = [];
@@ -625,6 +701,7 @@ function readSkills(): SkillMeta[] {
               name: meta.name,
               description: meta.description,
               isOfficial: false,
+              source: 'user',
               path: skillPath,
               userNote: skillNotes[meta.name],
               pinned: pinnedSkills.has(meta.name),
@@ -657,6 +734,7 @@ function readSkills(): SkillMeta[] {
                 name: meta.name,
                 description: meta.description,
                 isOfficial: false,
+                source: 'user',
                 path: skillPath,
                 userNote: skillNotes[meta.name],
                 pinned: pinnedSkills.has(meta.name),
@@ -672,36 +750,81 @@ function readSkills(): SkillMeta[] {
     }
   }
 
-  // 读取官方 skills（从 plugins cache）
+  // 读取插件 skills（官方 + 第三方 marketplace）
+  // 收集所有包含 <skillName>/SKILL.md 的 "skills" 根目录（含来源分类），再统一扫描。
   try {
-    const pluginsDir = path.join(claudeDir(), 'plugins', 'cache', 'claude-plugins-official');
-    if (fs.existsSync(pluginsDir)) {
-      const pluginDirs = fs.readdirSync(pluginsDir);
-      for (const pluginDir of pluginDirs) {
-        const skillsRoot = path.join(pluginsDir, pluginDir, 'skills');
-        if (fs.existsSync(skillsRoot)) {
-          const officialDirs = fs.readdirSync(skillsRoot);
-          for (const dir of officialDirs) {
-            const skillPath = path.join(skillsRoot, dir, 'SKILL.md');
-            if (fs.existsSync(skillPath)) {
-              try {
-                const content = fs.readFileSync(skillPath, { encoding: 'utf8' });
-                const meta = parseSkillMeta(content);
-                if (meta && !seenNames.has(meta.name)) {
-                  seenNames.add(meta.name);
-                  skills.push({
-                    name: meta.name,
-                    description: meta.description,
-                    isOfficial: true,
-                    path: skillPath,
-                    userNote: skillNotes[meta.name],
-                    pinned: pinnedSkills.has(meta.name),
-                  });
-                }
-              } catch (_e) {
-                // 读取失败跳过
+    const pluginSkillDirs: { skillsRoot: string; source: SkillSource }[] = [];
+    const owners = readMarketplaceOwners();
+
+    // 新结构（当前 Claude Code）：
+    //   ~/.claude/plugins/marketplaces/<marketplace>/{plugins,external_plugins}/<plugin>/skills/<skill>/SKILL.md
+    const marketplacesRoot = path.join(claudeDir(), 'plugins', 'marketplaces');
+    if (fs.existsSync(marketplacesRoot)) {
+      for (const marketplace of fs.readdirSync(marketplacesRoot)) {
+        const source = classifyMarketplace(marketplace, owners);
+        for (const group of ['plugins', 'external_plugins']) {
+          const groupRoot = path.join(marketplacesRoot, marketplace, group);
+          if (!fs.existsSync(groupRoot)) {
+            continue;
+          }
+          try {
+            for (const plugin of fs.readdirSync(groupRoot)) {
+              const skillsRoot = path.join(groupRoot, plugin, 'skills');
+              if (fs.existsSync(skillsRoot)) {
+                pluginSkillDirs.push({ skillsRoot, source });
               }
             }
+          } catch (_e) {
+            // 该分组不可读，跳过
+          }
+        }
+      }
+    }
+
+    // 旧结构兼容（官方 cache）：
+    //   ~/.claude/plugins/cache/claude-plugins-official/<plugin>/skills/<skill>/SKILL.md
+    const cacheRoot = path.join(claudeDir(), 'plugins', 'cache', 'claude-plugins-official');
+    if (fs.existsSync(cacheRoot)) {
+      try {
+        for (const plugin of fs.readdirSync(cacheRoot)) {
+          const skillsRoot = path.join(cacheRoot, plugin, 'skills');
+          if (fs.existsSync(skillsRoot)) {
+            pluginSkillDirs.push({ skillsRoot, source: 'official' });
+          }
+        }
+      } catch (_e) {
+        // cache 不可读，跳过
+      }
+    }
+
+    // 统一扫描每个 skills 根目录下的 <skillName>/SKILL.md
+    for (const { skillsRoot, source } of pluginSkillDirs) {
+      let officialDirs: string[];
+      try {
+        officialDirs = fs.readdirSync(skillsRoot);
+      } catch (_e) {
+        continue;
+      }
+      for (const dir of officialDirs) {
+        const skillPath = path.join(skillsRoot, dir, 'SKILL.md');
+        if (fs.existsSync(skillPath)) {
+          try {
+            const content = fs.readFileSync(skillPath, { encoding: 'utf8' });
+            const meta = parseSkillMeta(content);
+            if (meta && !seenNames.has(meta.name)) {
+              seenNames.add(meta.name);
+              skills.push({
+                name: meta.name,
+                description: meta.description,
+                isOfficial: true,
+                source,
+                path: skillPath,
+                userNote: skillNotes[meta.name],
+                pinned: pinnedSkills.has(meta.name),
+              });
+            }
+          } catch (_e) {
+            // 读取失败跳过
           }
         }
       }
@@ -710,13 +833,22 @@ function readSkills(): SkillMeta[] {
     // 读取官方 skills 失败，仅显示用户自定义
   }
 
-  // 排序：置顶 > 用户自定义 > 官方；名称字母序
+  // 挂上中文翻译（若翻译缓存中存在同名条目）
+  const translations = readSkillTranslations();
+  for (const s of skills) {
+    if (translations[s.name]) {
+      s.translation = translations[s.name];
+    }
+  }
+
+  // 排序：来源分组（自定义 > 官方 > 第三方），组内置顶优先，再按名称字母序
+  const sourceRank: Record<SkillSource, number> = { user: 0, official: 1, thirdparty: 2 };
   skills.sort((a, b) => {
+    if (sourceRank[a.source] !== sourceRank[b.source]) {
+      return sourceRank[a.source] - sourceRank[b.source];
+    }
     if (a.pinned !== b.pinned) {
       return a.pinned ? -1 : 1;
-    }
-    if (a.isOfficial !== b.isOfficial) {
-      return a.isOfficial ? 1 : -1;
     }
     return a.name.localeCompare(b.name);
   });
@@ -848,6 +980,25 @@ async function copyPlanToClipboard(fullSid: string, sourceOnly: boolean): Promis
   vscode.window.showInformationMessage('Claude Context Monitor：已复制计划内容到剪贴板。');
 }
 
+// 统一构造发给 webview 的 skills 数据（含翻译文件路径与自定义标签）。
+function buildSkillsMessage(): {
+  type: string;
+  skills: SkillMeta[];
+  translationsFile: string;
+  customTags: string[];
+  tagMembers: Record<string, string[]>;
+  customMembers: string[];
+} {
+  return {
+    type: 'skillsData',
+    skills: readSkills(),
+    translationsFile: translationsFilePath(),
+    customTags,
+    tagMembers,
+    customMembers,
+  };
+}
+
 // 会话面板：卡片式展示当前工作目录下的所有活跃会话，跟随 refresh() 实时刷新。
 class PanelProvider implements vscode.WebviewViewProvider {
   private readonly views = new Set<vscode.WebviewView>();
@@ -879,11 +1030,19 @@ class PanelProvider implements vscode.WebviewViewProvider {
       skillName?: string;
       note?: string;
       newContent?: string;
+      tag?: string;
+      members?: string[];
     }) => {
       if (msg.type === 'getSkills') {
         // 获取 skills 列表
-        const skills = readSkills();
-        view.webview.postMessage({ type: 'skillsData', skills });
+        view.webview.postMessage(buildSkillsMessage());
+        return;
+      }
+      if (msg.type === 'refreshSkills') {
+        // 手动刷新：重新扫描目录并给出明确提示
+        const payload = buildSkillsMessage();
+        view.webview.postMessage(payload);
+        vscode.window.showInformationMessage('Claude Skills 已刷新：共 ' + payload.skills.length + ' 个');
         return;
       }
       if (msg.type === 'updateNote' && msg.skillName && msg.note !== undefined) {
@@ -894,9 +1053,7 @@ class PanelProvider implements vscode.WebviewViewProvider {
           delete skillNotes[msg.skillName];
         }
         persistSkillNotes();
-        // 重新发送更新后的 skills 数据
-        const updatedSkills = readSkills();
-        view.webview.postMessage({ type: 'skillsData', skills: updatedSkills });
+        view.webview.postMessage(buildSkillsMessage());
         return;
       }
       if (msg.type === 'togglePin' && msg.skillName) {
@@ -906,18 +1063,65 @@ class PanelProvider implements vscode.WebviewViewProvider {
           pinnedSkills.add(msg.skillName);
         }
         persistPinnedSkills();
-        const skills = readSkills();
-        view.webview.postMessage({ type: 'skillsData', skills });
+        view.webview.postMessage(buildSkillsMessage());
         return;
       }
       if (msg.type === 'editSkill' && msg.skillName) {
         // 打开用户 skill 文件进行编辑
-        const skills = readSkills();
-        const skill = skills.find((s) => s.name === msg.skillName && !s.isOfficial);
+        const skill = readSkills().find((s) => s.name === msg.skillName && !s.isOfficial);
         if (skill) {
           const uri = vscode.Uri.file(skill.path);
           vscode.window.showTextDocument(uri, { preview: false });
         }
+        return;
+      }
+      if (msg.type === 'createTag') {
+        // 新建自定义标签：弹原生输入框，取名后建空标签
+        vscode.window
+          .showInputBox({
+            prompt: '新建自定义标签',
+            placeHolder: '例如：常用、前端、我的收藏',
+            validateInput: (v) => {
+              const name = (v || '').trim();
+              if (!name) return '标签名不能为空';
+              if (['官方', '第三方', '自定义', '全部'].includes(name)) return '不能与内置分类同名';
+              if (customTags.includes(name)) return '该标签已存在';
+              return undefined;
+            },
+          })
+          .then((v) => {
+            const name = (v || '').trim();
+            if (!name) return;
+            customTags.push(name);
+            if (!tagMembers[name]) tagMembers[name] = [];
+            persistCustomTags();
+            view.webview.postMessage({ ...buildSkillsMessage(), focusTag: name });
+          });
+        return;
+      }
+      if (msg.type === 'deleteTag' && msg.tag) {
+        const tag = msg.tag;
+        vscode.window
+          .showWarningMessage('删除标签「' + tag + '」？（不会删除 Skill 本身）', { modal: true }, '删除')
+          .then((choice) => {
+            if (choice !== '删除') return;
+            customTags = customTags.filter((t) => t !== tag);
+            delete tagMembers[tag];
+            persistCustomTags();
+            view.webview.postMessage(buildSkillsMessage());
+          });
+        return;
+      }
+      if (msg.type === 'setTagMembers' && msg.tag && Array.isArray(msg.members)) {
+        if (msg.tag === '__custom__') {
+          // 内置「自定义」的手动成员（本地来源的 skill 不在此列，由来源自动归入）
+          customMembers = msg.members.slice();
+          persistCustomTags();
+        } else if (customTags.includes(msg.tag)) {
+          tagMembers[msg.tag] = msg.members.slice();
+          persistCustomTags();
+        }
+        view.webview.postMessage(buildSkillsMessage());
         return;
       }
       if (!msg.sid) {
@@ -956,6 +1160,17 @@ class PanelProvider implements vscode.WebviewViewProvider {
   update(data: Usage | undefined, cwd: string | undefined): void {
     this.last = { data, cwd };
     this.post();
+  }
+
+  // 翻译缓存文件变化时调用：向所有可见面板重推 skills（含最新翻译）。
+  postSkills(): void {
+    if (this.views.size === 0) {
+      return;
+    }
+    const payload = buildSkillsMessage();
+    for (const view of this.views) {
+      view.webview.postMessage(payload);
+    }
   }
 
   private post(view?: vscode.WebviewView): void {
@@ -1071,6 +1286,19 @@ class PanelProvider implements vscode.WebviewViewProvider {
   .tab-icon {
     font-size: 14px;
     opacity: 0.9;
+    display: inline-flex;
+    align-items: center;
+  }
+  .tab-icon svg {
+    width: 15px;
+    height: 15px;
+  }
+  /* 内联 SVG 图标基准尺寸；随文字颜色（currentColor）自适应主题 */
+  .ico {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    vertical-align: -0.15em;
   }
   .tab-content {
     display: none;
@@ -1376,8 +1604,10 @@ class PanelProvider implements vscode.WebviewViewProvider {
     align-items: center;
   }
   .skill-btn {
-    font-size: 12px;
-    padding: 2px 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px;
     border-radius: 4px;
     cursor: pointer;
     background: transparent;
@@ -1388,6 +1618,10 @@ class PanelProvider implements vscode.WebviewViewProvider {
   .skill-btn:hover {
     background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.2));
     color: var(--vscode-foreground);
+  }
+  /* 已置顶（星标点亮）与已翻译（地球点亮）按钮高亮 */
+  .skill-btn.active {
+    color: var(--vscode-charts-yellow, #cca700);
   }
   .skill-desc {
     font-size: 12px;
@@ -1408,11 +1642,22 @@ class PanelProvider implements vscode.WebviewViewProvider {
     line-height: 1.5;
   }
   .skill-path {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
     font-family: var(--vscode-editor-font-family, monospace);
     word-break: break-all;
     opacity: 0.7;
   }
+  .skill-path .ico {
+    width: 12px;
+    height: 12px;
+    margin-top: 1px;
+  }
   .skill-note {
+    display: flex;
+    align-items: center;
+    gap: 5px;
     font-size: 11px;
     color: var(--vscode-charts-blue, #3794ff);
     font-style: italic;
@@ -1420,6 +1665,10 @@ class PanelProvider implements vscode.WebviewViewProvider {
     padding-top: 6px;
     border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,.12));
     cursor: pointer;
+  }
+  .skill-note .ico {
+    width: 12px;
+    height: 12px;
   }
   .skill-note:hover {
     opacity: 0.8;
@@ -1475,10 +1724,18 @@ class PanelProvider implements vscode.WebviewViewProvider {
     margin-top: 7px;
   }
   .skill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     font-size: 10px;
-    padding: 1px 6px;
+    padding: 1px 6px 1px 5px;
     border-radius: 9px;
     white-space: nowrap;
+  }
+  .skill-badge .ico {
+    width: 11px;
+    height: 11px;
+    vertical-align: middle;
   }
   .skill-badge.official {
     background: var(--vscode-badge-background);
@@ -1492,22 +1749,295 @@ class PanelProvider implements vscode.WebviewViewProvider {
     background: var(--vscode-charts-yellow, #cca700);
     color: #000;
   }
+  .skill-badge.thirdparty {
+    background: var(--vscode-charts-purple, #b180d7);
+    color: #000;
+  }
+  .skill-badge.translated {
+    background: var(--vscode-charts-blue, #3794ff);
+    color: #fff;
+  }
+  /* 分组标题 */
+  .skill-group-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--vscode-foreground);
+    text-transform: none;
+    margin: 10px 0 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.2));
+  }
+  .skill-group-title:first-child {
+    margin-top: 0;
+  }
+  .skill-group-title .ico {
+    width: 14px;
+    height: 14px;
+    opacity: 0.85;
+  }
+  .skill-group-count {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 6px;
+    border-radius: 9px;
+    background: var(--vscode-badge-background);
+    color: var(--vscode-badge-foreground);
+    margin-left: auto;
+  }
+  /* 已翻译的卡片翻译按钮：蓝色高亮 */
+  .skill-btn.translated {
+    color: var(--vscode-charts-blue, #3794ff);
+  }
+  /* 展开区中的英文原文 */
+  .skill-orig {
+    margin-bottom: 6px;
+    line-height: 1.5;
+    opacity: 0.85;
+  }
+  .skill-orig-label {
+    display: inline-block;
+    font-size: 10px;
+    padding: 0 5px;
+    margin-right: 5px;
+    border-radius: 8px;
+    background: var(--vscode-badge-background);
+    color: var(--vscode-badge-foreground);
+    vertical-align: middle;
+  }
+  /* 批量翻译工具栏 */
+  .skill-toolbar {
+    margin-top: 8px;
+  }
+  .skill-toolbar:empty {
+    margin-top: 0;
+  }
+  .skill-translate-all {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 8px;
+    font-size: 11px;
+    border-radius: 4px;
+    cursor: pointer;
+    border: 1px solid var(--vscode-button-border, transparent);
+    background: var(--vscode-button-secondaryBackground, rgba(128,128,128,.18));
+    color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  }
+  .skill-translate-all:hover {
+    background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.28));
+  }
+  .skill-translate-all .ico {
+    width: 13px;
+    height: 13px;
+  }
+  .skill-translate-done {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--vscode-charts-green, #89d185);
+  }
   .empty-skills {
     color: var(--vscode-descriptionForeground);
     padding: 16px 4px;
     line-height: 1.6;
     text-align: center;
   }
+  /* ===== 顶部类型标签导航栏 ===== */
+  .skill-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 0 0 8px;
+    flex: none;
+  }
+  .nav-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    font-size: 11px;
+    border-radius: 12px;
+    cursor: pointer;
+    border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.3));
+    background: transparent;
+    color: var(--vscode-descriptionForeground);
+    white-space: nowrap;
+  }
+  .nav-chip:hover {
+    background: var(--vscode-list-hoverBackground, rgba(128,128,128,.12));
+    color: var(--vscode-foreground);
+  }
+  .nav-chip.active {
+    background: var(--vscode-button-background);
+    color: var(--vscode-button-foreground);
+    border-color: var(--vscode-button-background);
+  }
+  .nav-chip .ico { width: 12px; height: 12px; }
+  .nav-chip-del {
+    display: inline-flex;
+    align-items: center;
+    margin: 0 -4px 0 1px;
+    border-radius: 50%;
+    opacity: 0.6;
+  }
+  .nav-chip-del .ico { width: 11px; height: 11px; }
+  .nav-chip-del:hover { opacity: 1; background: rgba(128,128,128,.35); }
+  .nav-add { padding: 3px 7px; }
+  .nav-add .ico { width: 13px; height: 13px; }
+  .nav-refresh { padding: 3px 7px; }
+  .nav-refresh .ico { width: 13px; height: 13px; }
+  @keyframes skillspin { to { transform: rotate(360deg); } }
+  .nav-refresh.spin svg { animation: skillspin 0.7s linear; transform-origin: center; }
+  /* 标签视图下的「添加/管理成员」按钮 */
+  .skill-tag-add {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 8px;
+    font-size: 11px;
+    border-radius: 4px;
+    cursor: pointer;
+    border: 1px dashed var(--vscode-button-border, rgba(128,128,128,.5));
+    background: transparent;
+    color: var(--vscode-foreground);
+  }
+  .skill-tag-add:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,.12)); }
+  .skill-tag-add .ico { width: 13px; height: 13px; }
+  /* ===== 标签成员选择器（覆盖层）===== */
+  .skill-picker {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0,0,0,.45);
+    padding: 16px;
+    box-sizing: border-box;
+  }
+  .picker-panel {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: 460px;
+    max-height: 100%;
+    background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+    border: 1px solid var(--vscode-widget-border, rgba(128,128,128,.35));
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 6px 24px rgba(0,0,0,.35);
+  }
+  .picker-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.2));
+  }
+  .picker-head span:first-child { flex: 1; }
+  .picker-x {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 4px;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    color: var(--vscode-descriptionForeground);
+  }
+  .picker-x .ico { width: 15px; height: 15px; }
+  .picker-x:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.2)); color: var(--vscode-foreground); }
+  .picker-panel .search-input { margin: 10px 12px 6px; width: auto; }
+  .picker-list { overflow-y: auto; padding: 4px 8px 8px; flex: 1; }
+  .pick-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 6px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .pick-row:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,.12)); }
+  .pick-row.on { background: var(--vscode-list-activeSelectionBackground, rgba(55,148,255,.18)); }
+  .pick-row.locked { cursor: default; opacity: 0.75; }
+  .pick-row.locked .pick-box { opacity: 0.7; }
+  .pick-box {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    flex: none;
+    margin-top: 1px;
+    border-radius: 4px;
+    border: 1.5px solid var(--vscode-checkbox-border, rgba(128,128,128,.6));
+    color: #fff;
+  }
+  .pick-row.on .pick-box {
+    background: var(--vscode-charts-blue, #3794ff);
+    border-color: var(--vscode-charts-blue, #3794ff);
+  }
+  .pick-box .ico { width: 12px; height: 12px; }
+  .pick-info { display: flex; flex-direction: column; min-width: 0; }
+  .pick-name { font-size: 12px; font-weight: 600; color: var(--vscode-foreground); }
+  .pick-src {
+    font-size: 9px;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 8px;
+    font-weight: 500;
+    background: var(--vscode-badge-background);
+    color: var(--vscode-badge-foreground);
+    vertical-align: middle;
+  }
+  .pick-desc {
+    font-size: 11px;
+    color: var(--vscode-descriptionForeground);
+    line-height: 1.4;
+    margin-top: 2px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .picker-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,.2));
+  }
+  .picker-count { font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .picker-btn {
+    padding: 4px 14px;
+    font-size: 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    border: none;
+  }
+  .picker-btn.save { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+  .picker-btn.save:hover { background: var(--vscode-button-hoverBackground); }
+  .picker-btn.cancel { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  .picker-btn.cancel:hover { background: var(--vscode-button-secondaryHoverBackground); }
 </style>
 </head>
 <body>
   <div class="tabs">
     <div class="tab active" data-tab="sessions">
-      <span class="tab-icon">💬</span>
+      <span class="tab-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
       <span>会话</span>
     </div>
     <div class="tab" data-tab="skills">
-      <span class="tab-icon">⚡</span>
+      <span class="tab-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
       <span>Skills</span>
     </div>
   </div>
@@ -1520,15 +2050,57 @@ class PanelProvider implements vscode.WebviewViewProvider {
   </div>
   <div id="tab-skills" class="tab-content">
     <div class="skills-content">
+      <div class="skill-nav" id="skillNav"></div>
       <div class="search-box">
         <div class="skill-stats" id="skillStats"></div>
         <input type="text" class="search-input" id="skillSearch" placeholder="搜索 Skill 名称或备注...">
+        <div class="skill-toolbar" id="skillToolbar"></div>
       </div>
       <div id="skillList"></div>
+    </div>
+    <div class="skill-picker" id="skillPicker" style="display:none">
+      <div class="picker-panel">
+        <div class="picker-head">
+          <span id="pickerTitle">选择 Skill</span>
+          <button class="picker-x" data-act="pickerClose" title="关闭"></button>
+        </div>
+        <input type="text" class="search-input" id="pickerSearch" placeholder="搜索 Skill...">
+        <div class="picker-list" id="pickerList"></div>
+        <div class="picker-foot">
+          <span class="picker-count" id="pickerCount"></span>
+          <span style="flex:1"></span>
+          <button class="picker-btn cancel" data-act="pickerClose">取消</button>
+          <button class="picker-btn save" data-act="pickerSave">确定</button>
+        </div>
+      </div>
     </div>
   </div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
+  // 内联 SVG 图标库（线性风格，stroke=currentColor 自适应主题明暗）
+  const SVG_HEAD = '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">';
+  const ICON = {
+    chat: SVG_HEAD + '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    zap: SVG_HEAD + '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+    copy: SVG_HEAD + '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    globe: SVG_HEAD + '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+    starOff: SVG_HEAD + '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+    starOn: '<svg class="ico" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+    edit: SVG_HEAD + '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>',
+    note: SVG_HEAD + '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>',
+    pin: SVG_HEAD + '<path d="M9 4h6l-1 7 3 3v2H7v-2l3-3-1-7z"/><line x1="12" y1="16" x2="12" y2="21"/></svg>',
+    user: SVG_HEAD + '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
+    shield: SVG_HEAD + '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+    box: SVG_HEAD + '<path d="M16.5 9.4 7.5 4.21"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>',
+    folder: SVG_HEAD + '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+    check: SVG_HEAD + '<polyline points="20 6 9 17 4 12"/></svg>',
+    plus: SVG_HEAD + '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+    trash: SVG_HEAD + '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+    tag: SVG_HEAD + '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>',
+    x: SVG_HEAD + '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    allList: SVG_HEAD + '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>',
+    refresh: SVG_HEAD + '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>',
+  };
   let archOpen = false; // 已归档区折叠状态
   const todoOpen = {}; // fullSid -> boolean，刷新时保留每张卡片的展开状态
   const planOpen = {}; // fullSid -> boolean，刷新时保留计划展开状态
@@ -1536,6 +2108,14 @@ class PanelProvider implements vscode.WebviewViewProvider {
   let currentTab = 'sessions'; // 当前选中 tab
   let allSkills = []; // 所有 skills
   let filteredSkills = []; // 过滤后的 skills
+  let translationsFile = ''; // 翻译缓存文件绝对路径（由扩展下发）
+  let customTags = []; // 用户自建标签名（有序）
+  let tagMembers = {}; // 标签名 -> skill 名称数组
+  let customMembers = []; // 手动纳入内置「自定义」的 skill 名称
+  let activeFilter = 'all'; // 当前导航筛选：all | official | thirdparty | user | tag:<名称>
+  let pickerTag = null; // 正在编辑成员的标签名（打开选择器时）；'__custom__' 表示内置自定义
+  let pickerSelected = null; // Set<skillName>，选择器里已勾选集合
+  let pickerLocked = null; // Set<skillName>，锁定（本地来源，不可取消）的行
   const skillExpanded = {}; // skillName -> boolean，记录每个 skill 的展开状态
   const skillEditingNote = {}; // skillName -> boolean，记录哪个 skill 正在编辑备注
 
@@ -1558,19 +2138,44 @@ class PanelProvider implements vscode.WebviewViewProvider {
 
   // 搜索 skills
   const skillSearch = document.getElementById('skillSearch');
-  skillSearch.addEventListener('input', (e) => {
-    const query = e.target.value.toLowerCase();
+  // 当前导航筛选下的基础集合（未叠加搜索词）
+  function baseSkills() {
+    if (activeFilter === 'all') return allSkills;
+    if (activeFilter === 'user') {
+      // 内置「自定义」= 本地来源 ∪ 手动纳入的成员
+      const extra = new Set(customMembers);
+      return allSkills.filter(s => s.source === 'user' || extra.has(s.name));
+    }
+    if (activeFilter === 'official' || activeFilter === 'thirdparty') {
+      return allSkills.filter(s => s.source === activeFilter);
+    }
+    if (activeFilter.indexOf('tag:') === 0) {
+      const tag = activeFilter.slice(4);
+      const members = new Set(tagMembers[tag] || []);
+      return allSkills.filter(s => members.has(s.name));
+    }
+    return allSkills;
+  }
+  function applySkillFilter() {
+    const base = baseSkills();
+    const query = (skillSearch.value || '').toLowerCase();
     if (!query) {
-      filteredSkills = allSkills;
+      filteredSkills = base;
     } else {
-      filteredSkills = allSkills.filter(s =>
+      filteredSkills = base.filter(s =>
         s.name.toLowerCase().includes(query) ||
         s.description.toLowerCase().includes(query) ||
+        (s.translation && s.translation.toLowerCase().includes(query)) ||
         (s.userNote && s.userNote.toLowerCase().includes(query))
       );
     }
+  }
+  skillSearch.addEventListener('input', () => {
+    applySkillFilter();
     renderSkills();
   });
+  document.getElementById('pickerSearch').addEventListener('input', () => renderPicker());
+  document.querySelector('.picker-x').innerHTML = ICON.x; // 关闭按钮图标
   function fmt(n){ if(n>=1e6) return (n/1e6).toFixed(2)+'M'; if(n>=1e3) return (n/1e3).toFixed(2)+'k'; return ''+n; }
   function ago(sec, now){
     const d = Math.max(0, now - sec);
@@ -1705,8 +2310,122 @@ class PanelProvider implements vscode.WebviewViewProvider {
       arc.innerHTML = '';
     }
   }
+  // 复制到剪贴板并给按钮一个短暂的 ✓ 反馈（okHtml/restoreHtml 为 HTML 片段，支持 SVG 图标）
+  function copyWithFeedback(btn, text, okHtml, restoreHtml) {
+    navigator.clipboard.writeText(text).then(() => {
+      if (!btn) return;
+      const prev = restoreHtml !== undefined ? restoreHtml : btn.innerHTML;
+      btn.innerHTML = okHtml;
+      setTimeout(() => { btn.innerHTML = prev; }, 1200);
+    });
+  }
+
+  // 构造「翻译单个 skill」的提示词
+  function buildTranslatePrompt(s) {
+    return [
+      '请把下面这个 Claude Code Skill 的描述翻译成简体中文，并写入翻译缓存文件，供 VSCode 扩展读取展示。',
+      '',
+      'Skill 名称: ' + s.name,
+      'SKILL 文件: ' + s.path,
+      '翻译缓存文件: ' + translationsFile,
+      '',
+      '原文 description:',
+      s.description,
+      '',
+      '请按以下步骤操作:',
+      '1. 把上面的 description 翻译成自然、准确的简体中文；命令、代码与专有名词（如 /command、MCP、skill 名、CLI 参数）保留原文不译。',
+      '2. 读取「翻译缓存文件」——它是一个 JSON 对象，key 为 skill 名称，value 为中文翻译；若文件不存在则视为空对象 {}。',
+      '3. 合并写回：把 key "' + s.name + '" 设为你的中文翻译，保留文件里其它已有条目，不要删除或改动它们。',
+      '4. 以 UTF-8 编码、2 空格缩进写回该 JSON 文件（须为合法 JSON）。',
+      '',
+      '完成后无需多余说明。'
+    ].join('\\n');
+  }
+
+  // 构造「批量翻译多个 skill」的提示词
+  function buildBatchPrompt(list) {
+    const lines = list.map(s => s.name + '\\t' + s.path);
+    return [
+      '请把下面这些 Claude Code Skill 的描述翻译成简体中文，并统一写入翻译缓存文件，供 VSCode 扩展读取展示。',
+      '',
+      '翻译缓存文件: ' + translationsFile,
+      '',
+      '需要翻译的 skills（共 ' + list.length + ' 个），每行格式为「名称<TAB>SKILL文件路径」:',
+      lines.join('\\n'),
+      '',
+      '请按以下步骤操作:',
+      '1. 依次读取每个 SKILL 文件，取出 frontmatter 里的 description 字段原文。',
+      '2. 翻译成自然、准确的简体中文；命令、代码与专有名词（/command、MCP、skill 名、CLI 参数）保留原文不译。',
+      '3. 读取翻译缓存文件（JSON 对象，key=skill 名称，value=中文翻译）；不存在则视为空对象 {}。',
+      '4. 把每个 skill 的翻译按 key=名称 合并写回，保留其它已有条目，不要删除或改动。',
+      '5. 以 UTF-8 编码、2 空格缩进写回合法 JSON。',
+      '',
+      '全部完成后无需多余说明。'
+    ].join('\\n');
+  }
+
   // Skills 卡片点击
   document.addEventListener('click', e => {
+    // ---- 顶部导航 / 标签 / 选择器（均不在卡片内，需先单独处理）----
+    // 删除标签的小 × （在 chip 内，需先于 navFilter 判断并阻止冒泡）
+    const delTag = e.target.closest('[data-act="deleteTag"]');
+    if (delTag) {
+      vscode.postMessage({ type: 'deleteTag', tag: delTag.getAttribute('data-tag') });
+      return;
+    }
+    const navChip = e.target.closest('[data-act="navFilter"]');
+    if (navChip) {
+      activeFilter = navChip.getAttribute('data-filter');
+      renderNav();
+      applySkillFilter();
+      renderSkills();
+      return;
+    }
+    if (e.target.closest('[data-act="createTag"]')) {
+      vscode.postMessage({ type: 'createTag' });
+      return;
+    }
+    const refreshBtn = e.target.closest('[data-act="refreshSkills"]');
+    if (refreshBtn) {
+      vscode.postMessage({ type: 'refreshSkills' }); // 后端重新扫描目录并弹提示
+      refreshBtn.classList.add('spin');
+      setTimeout(() => refreshBtn.classList.remove('spin'), 700);
+      return;
+    }
+    const manageBtn = e.target.closest('[data-act="managePicker"]');
+    if (manageBtn) {
+      openPicker(manageBtn.getAttribute('data-tag'));
+      return;
+    }
+    // 选择器内部
+    if (e.target.closest('[data-act="pickerClose"]')) { closePicker(); return; }
+    if (e.target.closest('[data-act="pickerSave"]')) {
+      if (pickerTag !== null) {
+        // 锁定项（本地来源）不写入手动成员，由来源自动归入
+        const members = [...pickerSelected].filter(n => !(pickerLocked && pickerLocked.has(n)));
+        vscode.postMessage({ type: 'setTagMembers', tag: pickerTag, members });
+      }
+      closePicker();
+      return;
+    }
+    const pickRow = e.target.closest('[data-act="pickToggle"]');
+    if (pickRow) {
+      const nm = pickRow.getAttribute('data-name');
+      if (pickerLocked && pickerLocked.has(nm)) return; // 本地来源，锁定不可取消
+      if (pickerSelected.has(nm)) pickerSelected.delete(nm);
+      else pickerSelected.add(nm);
+      renderPicker();
+      return;
+    }
+    // 「翻译全部未翻译」按钮（位于工具栏，不在卡片内，需先单独处理）
+    const translateAllBtn = e.target.closest('[data-act="translateAll"]');
+    if (translateAllBtn) {
+      const pending = filteredSkills.filter(s => !s.translation);
+      if (pending.length) {
+        copyWithFeedback(translateAllBtn, buildBatchPrompt(pending), ICON.check + ' 已复制，发给 Agent 即可');
+      }
+      return;
+    }
     // Skills 卡片点击
     const skillCard = e.target.closest('.skill-card');
     if (skillCard) {
@@ -1717,9 +2436,15 @@ class PanelProvider implements vscode.WebviewViewProvider {
       if (act === 'copyCmd') {
         const cmd = '/' + skillName;
         navigator.clipboard.writeText(cmd).then(() => {
-          btn.textContent = '✓';
-          setTimeout(() => { btn.textContent = '📋'; }, 1000);
+          btn.innerHTML = ICON.check;
+          setTimeout(() => { btn.innerHTML = ICON.copy; }, 1000);
         });
+        return;
+      } else if (act === 'translate') {
+        const skill = allSkills.find(s => s.name === skillName);
+        if (skill) {
+          copyWithFeedback(btn, buildTranslatePrompt(skill), ICON.check, ICON.globe);
+        }
         return;
       } else if (act === 'togglePin') {
         vscode.postMessage({ type: 'togglePin', skillName });
@@ -1832,37 +2557,194 @@ class PanelProvider implements vscode.WebviewViewProvider {
   window.addEventListener('message', e => {
     if (e.data.type === 'skillsData') {
       allSkills = e.data.skills || [];
-      filteredSkills = allSkills;
+      if (typeof e.data.translationsFile === 'string') {
+        translationsFile = e.data.translationsFile;
+      }
+      customTags = e.data.customTags || [];
+      tagMembers = e.data.tagMembers || {};
+      customMembers = e.data.customMembers || [];
+      // 新建标签后聚焦到它
+      if (e.data.focusTag) {
+        activeFilter = 'tag:' + e.data.focusTag;
+      }
+      // 当前选中的标签若已被删除，回退到「全部」
+      if (activeFilter.indexOf('tag:') === 0 && customTags.indexOf(activeFilter.slice(4)) < 0) {
+        activeFilter = 'all';
+      }
+      // 选择器开着时同步刷新其列表（__custom__ 为内置自定义，非用户标签）
+      if (pickerTag !== null) {
+        if (pickerTag !== '__custom__' && customTags.indexOf(pickerTag) < 0) closePicker();
+        else renderPicker();
+      }
+      renderNav();
+      applySkillFilter(); // 保留当前搜索词，自动刷新时不丢过滤
       renderSkills();
     } else {
       render(e.data);
     }
   });
 
+  // 渲染顶部类型标签导航栏（内置来源筛选 + 用户自建标签 + 新建按钮）
+  function renderNav() {
+    const nav = document.getElementById('skillNav');
+    if (!nav) return;
+    const chips = [
+      { f: 'all', label: '全部', icon: ICON.allList },
+      { f: 'official', label: '官方', icon: ICON.shield },
+      { f: 'thirdparty', label: '第三方', icon: ICON.box },
+      { f: 'user', label: '自定义', icon: ICON.user },
+    ];
+    let html = '';
+    for (const c of chips) {
+      html += '<button class="nav-chip' + (activeFilter === c.f ? ' active' : '') + '" data-act="navFilter" data-filter="' + c.f + '">' +
+        c.icon + '<span>' + c.label + '</span></button>';
+    }
+    for (const t of customTags) {
+      const f = 'tag:' + t;
+      const on = activeFilter === f;
+      html += '<button class="nav-chip tagchip' + (on ? ' active' : '') + '" data-act="navFilter" data-filter="' + esc(f) + '">' +
+        ICON.tag + '<span>' + esc(t) + '</span>' +
+        '<span class="nav-chip-del" data-act="deleteTag" data-tag="' + esc(t) + '" title="删除标签">' + ICON.x + '</span>' +
+        '</button>';
+    }
+    html += '<button class="nav-chip nav-add" data-act="createTag" title="新建自定义标签">' + ICON.plus + '</button>';
+    html += '<button class="nav-chip nav-refresh" data-act="refreshSkills" title="刷新（安装新 Skill 后点此重新扫描）">' + ICON.refresh + '</button>';
+    nav.innerHTML = html;
+  }
+
   // 渲染 skills 列表
   function renderSkills() {
     const container = document.getElementById('skillList');
     const stats = document.getElementById('skillStats');
+    const toolbar = document.getElementById('skillToolbar');
+    const isTag = activeFilter.indexOf('tag:') === 0;
+    const curTag = isTag ? activeFilter.slice(4) : null;
+
+    // 统计（基于当前筛选后的集合）
+    const translatedCount = filteredSkills.filter(s => s.translation).length;
+    let statLabel;
+    if (isTag) statLabel = '标签「' + esc(curTag) + '」· ' + filteredSkills.length + ' 个 Skill';
+    else if (activeFilter === 'official') statLabel = '官方 · ' + filteredSkills.length + ' 个';
+    else if (activeFilter === 'thirdparty') statLabel = '第三方 · ' + filteredSkills.length + ' 个';
+    else if (activeFilter === 'user') statLabel = '自定义 · ' + filteredSkills.length + ' 个';
+    else statLabel = '<b>' + filteredSkills.length + '</b> 个 Skill · ' +
+      allSkills.filter(s => s.source === 'user').length + ' 自定义 · ' +
+      allSkills.filter(s => s.source === 'official').length + ' 官方 · ' +
+      allSkills.filter(s => s.source === 'thirdparty').length + ' 第三方';
+    stats.innerHTML = statLabel + (translatedCount ? ' · ' + translatedCount + ' 已译' : '');
+
+    // 可手动管理成员的视图：用户标签，或内置「自定义」
+    const canManage = isTag || activeFilter === 'user';
+    const manageTag = isTag ? curTag : '__custom__';
+    const manageLabel = isTag ? '添加 / 管理该标签的 Skill' : '添加 / 管理「自定义」的 Skill';
+
+    // 工具栏：可管理视图显示「添加/管理成员」；其它视图显示批量翻译按钮
+    if (toolbar) {
+      if (canManage) {
+        toolbar.innerHTML = '<button class="skill-tag-add" data-act="managePicker" data-tag="' + esc(manageTag) + '">' +
+          ICON.plus + '<span>' + manageLabel + '</span></button>';
+      } else {
+        const pending = filteredSkills.length - translatedCount;
+        toolbar.innerHTML = pending
+          ? '<button class="skill-translate-all" data-act="translateAll" title="复制批量翻译指令，粘贴给 Agent 执行">' + ICON.globe + '<span>复制翻译指令（' + pending + ' 个未译）</span></button>'
+          : (filteredSkills.length ? '<span class="skill-translate-done">' + ICON.check + ' 已全部翻译</span>' : '');
+      }
+    }
+
+    // 空态（按上下文给不同提示）
     if (filteredSkills.length === 0) {
-      container.innerHTML = '<div class="empty-skills">暂无 Skill 或未找到匹配结果</div>';
-      stats.innerHTML = '';
+      const q = (skillSearch.value || '').trim();
+      let msg;
+      if (q) msg = '未找到匹配「' + esc(q) + '」的 Skill';
+      else if (isTag) msg = '标签「' + esc(curTag) + '」还没有 Skill。<br>点击上方按钮把已有 Skill 加进来。';
+      else if (activeFilter === 'user') msg = '「自定义」暂无 Skill。<br>你写在 ~/.claude/skills/ 的本地 Skill 会自动出现在这里；<br>也可点击上方按钮，把官方 / 第三方的 Skill 纳入自定义。';
+      else msg = '暂无 Skill';
+      container.innerHTML = '<div class="empty-skills">' + msg + '</div>';
       return;
     }
-    const userCount = filteredSkills.filter(s => !s.isOfficial).length;
-    const officialCount = filteredSkills.filter(s => s.isOfficial).length;
-    const pinnedCount = filteredSkills.filter(s => s.pinned).length;
-    stats.innerHTML = '<b>' + filteredSkills.length + '</b> 个 Skill · ' +
-      userCount + ' 自定义 · ' + officialCount + ' 官方' +
-      (pinnedCount ? ' · ' + pinnedCount + ' 置顶' : '');
-    container.innerHTML = filteredSkills.map(skill => skillCard(skill)).join('');
+
+    // 「全部」视图按来源分组；其它视图（来源筛选 / 标签）平铺
+    if (activeFilter === 'all') {
+      const groups = [
+        { key: 'user', label: '自定义', icon: ICON.user },
+        { key: 'official', label: '官方', icon: ICON.shield },
+        { key: 'thirdparty', label: '第三方', icon: ICON.box },
+      ];
+      let html = '';
+      for (const g of groups) {
+        const items = filteredSkills.filter(s => s.source === g.key);
+        if (!items.length) continue;
+        html += '<div class="skill-group-title">' + g.icon + '<span>' + g.label + '</span>' +
+          '<span class="skill-group-count">' + items.length + '</span></div>' +
+          items.map(skill => skillCard(skill)).join('');
+      }
+      container.innerHTML = html;
+    } else {
+      container.innerHTML = filteredSkills.map(skill => skillCard(skill)).join('');
+    }
+  }
+
+  // ===== 成员选择器（picker）：用户标签 或 内置「自定义」(__custom__) =====
+  function openPicker(tag) {
+    pickerTag = tag;
+    pickerLocked = new Set();
+    if (tag === '__custom__') {
+      // 本地来源 skill 天然属于「自定义」，锁定预勾选、不可取消
+      allSkills.forEach(s => { if (s.source === 'user') pickerLocked.add(s.name); });
+      pickerSelected = new Set(customMembers);
+      pickerLocked.forEach(n => pickerSelected.add(n));
+    } else {
+      pickerSelected = new Set(tagMembers[tag] || []);
+    }
+    document.getElementById('pickerSearch').value = '';
+    document.getElementById('skillPicker').style.display = 'flex';
+    renderPicker();
+    setTimeout(() => { const i = document.getElementById('pickerSearch'); if (i) i.focus(); }, 0);
+  }
+  function closePicker() {
+    pickerTag = null;
+    pickerSelected = null;
+    pickerLocked = null;
+    document.getElementById('skillPicker').style.display = 'none';
+  }
+  function renderPicker() {
+    if (pickerTag === null) return;
+    const isCustom = pickerTag === '__custom__';
+    document.getElementById('pickerTitle').textContent = isCustom
+      ? '管理「自定义」的 Skill'
+      : '管理标签「' + pickerTag + '」的 Skill';
+    const q = (document.getElementById('pickerSearch').value || '').toLowerCase();
+    const list = allSkills.filter(s => !q ||
+      s.name.toLowerCase().includes(q) ||
+      (s.translation && s.translation.toLowerCase().includes(q)) ||
+      s.description.toLowerCase().includes(q));
+    const srcLabel = { user: '自定义', official: '官方', thirdparty: '第三方' };
+    document.getElementById('pickerList').innerHTML = list.map(s => {
+      const on = pickerSelected.has(s.name);
+      const locked = pickerLocked && pickerLocked.has(s.name);
+      const desc = s.translation ? s.translation : s.description;
+      return '<div class="pick-row' + (on ? ' on' : '') + (locked ? ' locked' : '') + '" data-act="pickToggle" data-name="' + esc(s.name) + '"' +
+        (locked ? ' title="本地来源，自动属于自定义"' : '') + '>' +
+        '<span class="pick-box">' + (on ? ICON.check : '') + '</span>' +
+        '<span class="pick-info"><span class="pick-name">' + esc(s.name) +
+          '<span class="pick-src">' + (srcLabel[s.source] || '') + (locked ? ' · 自动' : '') + '</span></span>' +
+          '<span class="pick-desc">' + esc(desc) + '</span></span>' +
+      '</div>';
+    }).join('') || '<div class="empty-skills">无匹配 Skill</div>';
+    document.getElementById('pickerCount').textContent = '已选 ' + pickerSelected.size + ' 个';
   }
 
   function skillCard(s) {
     const badges = [];
-    if (s.pinned) badges.push('<span class="skill-badge pinned">📌 置顶</span>');
-    badges.push(s.isOfficial
-      ? '<span class="skill-badge official">官方</span>'
-      : '<span class="skill-badge user">自定义</span>');
+    if (s.pinned) badges.push('<span class="skill-badge pinned">' + ICON.pin + '置顶</span>');
+    if (s.source === 'official') {
+      badges.push('<span class="skill-badge official">' + ICON.shield + '官方</span>');
+    } else if (s.source === 'thirdparty') {
+      badges.push('<span class="skill-badge thirdparty">' + ICON.box + '第三方</span>');
+    } else {
+      badges.push('<span class="skill-badge user">' + ICON.user + '自定义</span>');
+    }
+    if (s.translation) badges.push('<span class="skill-badge translated">' + ICON.globe + '已译</span>');
     const badgeHtml = badges.length ? '<div class="skill-badges">' + badges.join('') + '</div>' : '';
 
     // 备注区域：如果正在编辑则显示编辑器，否则显示备注内容
@@ -1876,30 +2758,40 @@ class PanelProvider implements vscode.WebviewViewProvider {
         '</div>' +
       '</div>';
     } else if (s.userNote) {
-      noteHtml = '<div class="skill-note" data-act="editNoteInline" data-skill="' + esc(s.name) + '">💡 ' + esc(s.userNote) + '</div>';
+      noteHtml = '<div class="skill-note" data-act="editNoteInline" data-skill="' + esc(s.name) + '">' + ICON.note + '<span>' + esc(s.userNote) + '</span></div>';
     }
 
     const expanded = !!skillExpanded[s.name];
     const expandedClass = expanded ? ' expanded' : '';
 
-    // 详细信息（仅展开时显示）
+    // 描述：有翻译则优先展示中文
+    const descText = s.translation ? s.translation : s.description;
+
+    // 详细信息（仅展开时显示）：路径 +（若已翻译）英文原文
+    const origHtml = s.translation
+      ? '<div class="skill-orig"><span class="skill-orig-label">原文</span>' + esc(s.description) + '</div>'
+      : '';
     const detailHtml = '<div class="skill-detail">' +
-      '<div class="skill-path">📁 ' + esc(s.path) + '</div>' +
+      origHtml +
+      '<div class="skill-path">' + ICON.folder + '<span>' + esc(s.path) + '</span></div>' +
     '</div>';
+
+    const translateTitle = s.translation ? '重新复制翻译指令（发给 Agent）' : '复制翻译指令（发给 Agent）';
 
     return '<div class="skill-card' + (s.pinned ? ' pinned' : '') + expandedClass + '" data-name="' + esc(s.name) + '" data-expanded="' + expanded + '">' +
       '<div class="skill-header">' +
         '<div class="skill-name">' + esc(s.name) + '</div>' +
         '<div class="skill-actions">' +
-          '<button class="skill-btn" data-act="copyCmd" title="复制调用命令">📋</button>' +
-          '<button class="skill-btn" data-act="togglePin" title="' + (s.pinned ? '取消置顶' : '置顶') + '">' +
-            (s.pinned ? '⭐' : '☆') +
+          '<button class="skill-btn" data-act="copyCmd" title="复制调用命令">' + ICON.copy + '</button>' +
+          '<button class="skill-btn' + (s.translation ? ' translated' : '') + '" data-act="translate" title="' + translateTitle + '">' + ICON.globe + '</button>' +
+          '<button class="skill-btn' + (s.pinned ? ' active' : '') + '" data-act="togglePin" title="' + (s.pinned ? '取消置顶' : '置顶') + '">' +
+            (s.pinned ? ICON.starOn : ICON.starOff) +
           '</button>' +
-          (s.isOfficial ? '' : '<button class="skill-btn" data-act="edit" title="编辑">✏️</button>') +
-          '<button class="skill-btn" data-act="addNote" title="添加/编辑备注">💬</button>' +
+          (s.isOfficial ? '' : '<button class="skill-btn" data-act="edit" title="编辑">' + ICON.edit + '</button>') +
+          '<button class="skill-btn" data-act="addNote" title="添加/编辑备注">' + ICON.note + '</button>' +
         '</div>' +
       '</div>' +
-      '<div class="skill-desc">' + esc(s.description) + '</div>' +
+      '<div class="skill-desc">' + esc(descText) + '</div>' +
       badgeHtml + noteHtml + detailHtml +
     '</div>';
   }
@@ -1947,6 +2839,27 @@ function setupForWorkspace(): void {
   refresh();
 }
 
+// 监听 ~/.claude 目录，当 skill-translations.json 被 Agent 写入时，自动向面板重推 skills。
+// 监听目录（而非文件本身）：文件可能尚不存在，且写入常表现为 rename/replace。
+function watchTranslations(context: vscode.ExtensionContext): void {
+  try {
+    translationWatcher = fs.watch(claudeDir(), (_event, filename) => {
+      if (filename && filename.toString() !== 'skill-translations.json') {
+        return;
+      }
+      if (translationDebounce) {
+        clearTimeout(translationDebounce);
+      }
+      translationDebounce = setTimeout(() => {
+        panelProvider?.postSkills();
+      }, 300);
+    });
+    context.subscriptions.push({ dispose: () => translationWatcher?.close() });
+  } catch (_e) {
+    // 无法监听：用户切到 Skills tab 或触发刷新时仍会重新读取翻译
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   // 载入持久化的归档集合与每会话上限覆盖。
   storage = context.globalState;
@@ -1954,6 +2867,9 @@ export function activate(context: vscode.ExtensionContext): void {
   limitOverrides = storage.get<Record<string, number>>('limitOverrides', {});
   skillNotes = storage.get<Record<string, string>>('skillNotes', {});
   pinnedSkills = new Set(storage.get<string[]>('pinnedSkills', []));
+  customTags = storage.get<string[]>('customTags', []);
+  tagMembers = storage.get<Record<string, string[]>>('tagMembers', {});
+  customMembers = storage.get<string[]>('customMembers', []);
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'claudeContextMonitor.openPanel'; // 点击打开活动栏会话面板
@@ -1976,6 +2892,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   setupForWorkspace();
+  watchTranslations(context);
 
   const cfg = vscode.workspace.getConfiguration('claudeContextMonitor');
   const intervalSec = Math.max(1, cfg.get<number>('pollIntervalSeconds', 5));
