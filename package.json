@@ -1,0 +1,93 @@
+{
+  "name": "claude-context-monitor",
+  "displayName": "Claude Context Monitor",
+  "description": "在 VSCode 状态栏实时显示当前 Claude Code 会话的模型与上下文占用率",
+  "version": "0.1.3",
+  "publisher": "su-dev",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:claudeMonitor.panel",
+    "onView:claudeMonitor.explorerPanel"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "claudeContextMonitor.openPanel",
+        "title": "Claude Context Monitor: 打开会话面板"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "claudeMonitor",
+          "title": "Claude 会话",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "claudeMonitor": [
+        {
+          "id": "claudeMonitor.panel",
+          "name": "上下文占用",
+          "type": "webview"
+        }
+      ],
+      "explorer": [
+        {
+          "id": "claudeMonitor.explorerPanel",
+          "name": "上下文占用",
+          "type": "webview"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Claude Context Monitor",
+      "properties": {
+        "claudeContextMonitor.displayMode": {
+          "type": "string",
+          "enum": [
+            "full",
+            "compact",
+            "percent"
+          ],
+          "default": "full",
+          "enumDescriptions": [
+            "🧠 Opus 4.8 | 37% (162k/1M)",
+            "O4.8 | 37% 162k/1M",
+            "37% (162k/1M)"
+          ],
+          "description": "状态栏显示模式"
+        },
+        "claudeContextMonitor.pollIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "兜底轮询间隔（秒）。fs.watch 漏报时由此刷新。"
+        },
+        "claudeContextMonitor.contextWindowSize": {
+          "type": "number",
+          "default": 0,
+          "description": "context 上限（tokens）。0 = 自动判定（会话内出现过 >200k 输入则按 1M，否则 200k）。需强制时填 200000 或 1000000。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.80.0",
+    "typescript": "^5.4.0"
+  }
+}
