@@ -114,6 +114,15 @@ export function weekUsd(stats: StatsResponse, sinceMs: number): number {
   return sum;
 }
 
+// 账单周固定 7 天一轮：重置时间若已成过去（跨周了但还没拿到服务端新值），
+// 按周期往后滚整周推算出"当前周期"的重置点。真值/未过期时原样返回。
+export function nextResetMs(resetsAtMs: number, nowMs: number): number {
+  if (!isFinite(resetsAtMs) || resetsAtMs <= 0) return nowMs;
+  let ms = resetsAtMs;
+  while (ms <= nowMs) ms += 7 * 86400000;
+  return ms;
+}
+
 // 单台设备的周限制 = 总额 / 拼车人数（4人车→$500，双人车→$1000）
 export function deviceQuotaFor(carpoolSize: number): number {
   const n = carpoolSize === 2 ? 2 : 4;
@@ -404,12 +413,13 @@ const K_PASSWORD = 'reclaude.password';
 const K_COOKIE = 'reclaude.cookie';
 const K_DEVICE_ID = 'reclaude.deviceId';
 const K_CARPOOL = 'reclaude.carpoolSize';
+const K_RESETS = 'reclaude.resetsAt'; // 上次拿到的账单周重置时间（毫秒），持久化以免首刷抖动退回滚动窗口
 
 export class ReclaudeSession {
   private cookie = '';
   private devices: Device[] = [];
   private devicesLoaded = false;
-  private resetsAtMs = 0; // 账单周重置时间缓存
+  private resetsAtMs = 0; // 账单周重置时间缓存（0 = 未载入）
   private carpool = 0; // 0 = 未载入；4 或 2
   private selectedDeviceId = -1; // -1 = 未从存储载入（默认 0=全部，选过则记住）
 
@@ -464,15 +474,32 @@ export class ReclaudeSession {
     return this.devices;
   }
 
-  // 账单周重置时间（seven_day.resets_at）：缓存；拿不到就回退成"最近 7 天"
+  // 载入账单周重置时间：内存缓存优先，回退到持久化的上次真值
+  private loadResetsAt(): number {
+    if (!this.resetsAtMs) this.resetsAtMs = this.storage.get<number>(K_RESETS, 0) || 0;
+    return this.resetsAtMs;
+  }
+  private async saveResetsAt(ms: number): Promise<void> {
+    this.resetsAtMs = ms;
+    await this.storage.update(K_RESETS, ms);
+  }
+
+  // 账单周重置时间（seven_day.resets_at）：持久化缓存，过了重置点才重取。
+  // 关键：重置点是"未来时刻"，只要 now < 它就说明账单周没翻篇，直接用缓存；一旦 now 追上它，
+  // 说明已跨周，重取拿到新窗口（修跨周不清零）。拿不到真值时优先沿用上次持久化的真值，
+  // 绝不退回"从现在滚动 7 天"——那是 0.9.0 已废弃的口径，会把上一周花费算进来、并造成首刷跳变。
   private async ensureResetsAt(cookie: string, orgId: number): Promise<number> {
-    if (this.resetsAtMs) return this.resetsAtMs;
+    const cached = this.loadResetsAt();
+    if (cached && Date.now() < cached) return cached; // 重置点未到 → 用缓存，不打刷新接口
     try {
-      this.resetsAtMs = await httpResetsAt(cookie, orgId);
-      return this.resetsAtMs;
+      const ms = await httpResetsAt(cookie, orgId);
+      await this.saveResetsAt(ms); // 持久化真值，跨会话/跨首刷都稳定
+      return ms;
     } catch (e) {
       if (e instanceof AuthExpiredError) throw e;
-      return Date.now(); // 拿不到就用现在（窗口 = 最近 7 天），不缓存
+      // 有上次真值就沿用（哪怕已过期——使用点 nextResetMs 会滚到当前周期，且不持久化推算值，
+      // 下次轮询仍会重试真值）；实在从没拿到过才最后降级成"最近 7 天"
+      return cached || Date.now();
     }
   }
 
@@ -492,9 +519,11 @@ export class ReclaudeSession {
       throw new Error('账号下没有可用设备，拿不到 org_id');
     }
 
-    const resetsAtMs = await this.ensureResetsAt(cookie, orgId);
-    const sinceMs = resetsAtMs - 7 * 86400000; // 账单周起点
     const now = Date.now();
+    // 统一在使用点滚周期：拿到的重置点若已成过去（服务端快照滞后 / 重取失败沿用旧真值），
+    // 按 7 天一轮推算到当前周期，保证窗口只含本账单周、"N 天后重置"不卡死
+    const resetsAtMs = nextResetMs(await this.ensureResetsAt(cookie, orgId), now);
+    const sinceMs = resetsAtMs - 7 * 86400000; // 账单周起点
     const size = this.carpoolSize();
     const deviceQuota = deviceQuotaFor(size); // 单台上限：$500 / $1000
 
@@ -633,6 +662,7 @@ export class ReclaudeSession {
     this.resetsAtMs = 0;
     this.selectedDeviceId = 0;
     await this.storage.update(K_DEVICE_ID, undefined);
+    await this.storage.update(K_RESETS, undefined);
     return { status: 'needLogin' };
   }
 
