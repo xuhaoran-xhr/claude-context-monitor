@@ -45,6 +45,19 @@ Skills 来源（按优先级）：
 
 同名 Skill 按优先级去重，用户全局 > 项目级 > 官方。
 
+### reclaude.ai 额度面板
+
+面板顶部第三个 tab **「额度」**，直接在 VSCode 里查看 [reclaude.ai](https://www.reclaude.ai) 的用量花费，不用再开网页。
+
+- **只填邮箱 + 密码** — 首次点进去是登录页，填账密即可，**别的什么都不用填**。`org_id` 与设备列表登录后自动获取。账密**加密存于系统钥匙串**（Windows 凭据管理器），不写进任何明文文件。
+- **自动重登** — 登录后插件持有 `rc_sid` 会话去查 `usage/stats`；会话过期时用存好的账密**自动重新登录**，你无需再手动贴 Cookie。
+- **设备下拉** — 「全部设备」或某台设备（未吊销、按最近使用排序），选某台就按 `device_id` 过滤。
+- **周额度进度条** — 一个 `Weekly (7 day)` 进度条：显示近 7 天总花费及其占 **$2000 周额度**的百分比（<70% 绿 / ≥70% 黄 / ≥90% 红）。右上角可一键刷新、退出登录。
+
+登录后自动串起：`POST /api/auth/login` 拿 `rc_sid` → `GET /api/app/devices` 拿 `org_id` 和设备列表 → `GET /api/app/usage/stats?range&org_id[&device_id]` 取用量。
+
+> 所有网络请求都在扩展（Node）侧发起并**只发往 reclaude.ai**，webview 只收算好的展示数据。凭据存 VSCode `SecretStorage`。
+
 ## 工作原理
 
 

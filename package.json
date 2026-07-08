@@ -1,8 +1,8 @@
 {
   "name": "claude-context-monitor",
   "displayName": "Claude Context Monitor",
-  "description": "在 VSCode 状态栏实时显示当前 Claude Code 会话的模型与上下文占用率，管理会话和 Skills",
-  "version": "0.7.0",
+  "description": "在 VSCode 状态栏实时显示当前 Claude Code 会话的模型与上下文占用率，管理会话和 Skills，并查看 reclaude.ai 用量额度",
+  "version": "0.9.4",
   "publisher": "su-dev",
   "engines": {
     "vscode": "^1.80.0"

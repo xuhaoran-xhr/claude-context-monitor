@@ -9,8 +9,10 @@ import {
 } from './modelMeta';
 import { PlanProgress, extractPlanFromContent } from './planProgress';
 import { TodoProgress, extractTodoProgressFromContent } from './todoProgress';
+import { ReclaudeSession, ReclaudeState } from './reclaude';
 
 let statusBarItem: vscode.StatusBarItem;
+let reclaudeSession: ReclaudeSession | undefined; // reclaude.ai 额度会话（登录态 + 拉取）
 let watcher: fs.FSWatcher | undefined;
 let pollTimer: NodeJS.Timeout | undefined;
 let watchDebounce: NodeJS.Timeout | undefined; // fs.watch 高频回调防抖
@@ -1032,7 +1034,57 @@ class PanelProvider implements vscode.WebviewViewProvider {
       newContent?: string;
       tag?: string;
       members?: string[];
+      email?: string;
+      password?: string;
+      deviceId?: number;
+      size?: number;
     }) => {
+      // ---- reclaude 额度 tab ----
+      if (msg.type === 'reclaudeGetState' || msg.type === 'reclaudeRefresh') {
+        if (!reclaudeSession) return;
+        // 首次打开才整页 loading；刷新（含 2 分钟自动轮询）静默，不闪 loading
+        if (msg.type === 'reclaudeGetState') this.postReclaude({ status: 'loading' });
+        const p =
+          msg.type === 'reclaudeGetState'
+            ? reclaudeSession.getState()
+            : reclaudeSession.refresh();
+        p.then((s) => this.postReclaude(s)).catch((err) =>
+          this.postReclaude({ status: 'error', message: String(err) })
+        );
+        return;
+      }
+      if (msg.type === 'reclaudeLogin') {
+        if (!reclaudeSession) return;
+        this.postReclaude({ status: 'loading' });
+        reclaudeSession
+          .login(msg.email || '', msg.password || '')
+          .then((s) => this.postReclaude(s))
+          .catch((err) => this.postReclaude({ status: 'error', message: String(err) }));
+        return;
+      }
+      if (msg.type === 'reclaudeLogout') {
+        if (!reclaudeSession) return;
+        reclaudeSession.logout().then((s) => this.postReclaude(s));
+        return;
+      }
+      if (msg.type === 'reclaudeSetDevice') {
+        if (!reclaudeSession) return;
+        this.postReclaude({ status: 'loading' });
+        reclaudeSession
+          .setDevice(typeof msg.deviceId === 'number' ? msg.deviceId : 0)
+          .then((s) => this.postReclaude(s))
+          .catch((err) => this.postReclaude({ status: 'error', message: String(err) }));
+        return;
+      }
+      if (msg.type === 'reclaudeSetCarpool') {
+        if (!reclaudeSession) return;
+        this.postReclaude({ status: 'loading' });
+        reclaudeSession
+          .setCarpool(msg.size === 2 ? 2 : 4)
+          .then((s) => this.postReclaude(s))
+          .catch((err) => this.postReclaude({ status: 'error', message: String(err) }));
+        return;
+      }
       if (msg.type === 'getSkills') {
         // 获取 skills 列表
         view.webview.postMessage(buildSkillsMessage());
@@ -1170,6 +1222,13 @@ class PanelProvider implements vscode.WebviewViewProvider {
     const payload = buildSkillsMessage();
     for (const view of this.views) {
       view.webview.postMessage(payload);
+    }
+  }
+
+  // 广播 reclaude 额度状态到所有可见面板。
+  postReclaude(state: ReclaudeState): void {
+    for (const view of this.views) {
+      view.webview.postMessage({ type: 'reclaudeState', state });
     }
   }
 
@@ -2028,6 +2087,86 @@ class PanelProvider implements vscode.WebviewViewProvider {
   .picker-btn.save:hover { background: var(--vscode-button-hoverBackground); }
   .picker-btn.cancel { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
   .picker-btn.cancel:hover { background: var(--vscode-button-secondaryHoverBackground); }
+
+  /* ---- 额度 tab ---- */
+  .rc-wrap { padding: 14px 12px; display: flex; flex-direction: column; gap: 14px; }
+  /* 登录 */
+  .rc-login { display: flex; flex-direction: column; gap: 9px; padding: 6px 2px; }
+  .rc-login-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .rc-login-sub { font-size: 12px; color: var(--vscode-descriptionForeground); margin-bottom: 4px; }
+  .rc-input {
+    width: 100%; box-sizing: border-box; padding: 8px 10px;
+    background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, rgba(128,128,128,.35)); border-radius: 6px;
+    font-size: 13px; outline: none; transition: border-color .15s ease;
+  }
+  .rc-input::placeholder { color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground)); }
+  .rc-input:focus { border-color: var(--vscode-focusBorder); }
+  .rc-btn-primary {
+    width: 100%; padding: 9px 12px; margin-top: 2px; border: none; border-radius: 6px; cursor: pointer;
+    font-size: 13px; font-weight: 600;
+    background: var(--vscode-button-background); color: var(--vscode-button-foreground);
+    transition: background .15s ease;
+  }
+  .rc-btn-primary:hover { background: var(--vscode-button-hoverBackground); }
+  .rc-btn-primary:disabled { opacity: .55; cursor: default; }
+  .rc-btn-secondary { padding: 6px 12px; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  .rc-btn-link { background: none; border: none; color: var(--vscode-textLink-foreground); cursor: pointer; font-size: 12px; padding: 4px; }
+  .rc-hint { font-size: 11px; color: var(--vscode-descriptionForeground); line-height: 1.65; margin-top: 2px; }
+  .rc-msg { font-size: 12px; padding: 7px 9px; border-radius: 5px; background: rgba(128,128,128,.12); line-height: 1.5; }
+  .rc-msg-err { color: var(--vscode-errorForeground); background: rgba(244,71,71,.12); }
+  .rc-loading, .rc-error { padding: 24px 4px; color: var(--vscode-descriptionForeground); display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+  /* 头部：设备下拉 + 操作图标 */
+  .rc-head { display: flex; align-items: center; gap: 6px; }
+  .rc-device-select {
+    flex: 1; min-width: 0; padding: 6px 9px; font-size: 12px; border-radius: 6px;
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
+    color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+    border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, rgba(128,128,128,.35)));
+    outline: none; cursor: pointer;
+  }
+  .rc-device-select:focus { border-color: var(--vscode-focusBorder); }
+  .rc-icon-btn {
+    flex: none; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center;
+    border: none; border-radius: 6px; background: transparent; color: var(--vscode-icon-foreground, var(--vscode-foreground));
+    cursor: pointer; transition: background .15s ease;
+  }
+  .rc-icon-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.12)); }
+  .rc-icon-btn svg { width: 15px; height: 15px; opacity: .85; }
+  /* 拼车类型切换（黑白、紧凑） */
+  .rc-carpool { display: flex; align-items: center; gap: 7px; }
+  .rc-carpool-label { font-size: 11px; color: var(--vscode-descriptionForeground); flex: none; }
+  .rc-seg { display: inline-flex; border: 1px solid var(--vscode-input-border, rgba(128,128,128,.3)); border-radius: 4px; overflow: hidden; }
+  .rc-seg button { padding: 2px 8px; border: none; background: transparent; color: var(--vscode-descriptionForeground); cursor: pointer; font-size: 11px; line-height: 1.7; }
+  .rc-seg button + button { border-left: 1px solid var(--vscode-input-border, rgba(128,128,128,.3)); }
+  .rc-seg button:hover:not(.active) { color: var(--vscode-foreground); }
+  .rc-seg button.active { background: var(--vscode-foreground); color: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
+  .rc-carpool-hint { font-size: 11px; color: var(--vscode-descriptionForeground); margin-left: auto; font-variant-numeric: tabular-nums; }
+  /* 周额度卡 */
+  .rc-weekly { padding: 15px 16px 16px; border-radius: 12px; background: var(--vscode-tab-activeBackground, rgba(128,128,128,.08)); border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.18)); }
+  .rc-weekly-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  .rc-weekly-label { font-size: 12px; color: var(--vscode-descriptionForeground); }
+  .rc-weekly-pct { font-size: 30px; font-weight: 700; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  .rc-weekly-bar { height: 8px; border-radius: 999px; background: rgba(128,128,128,.2); overflow: hidden; }
+  .rc-weekly-bar > i { display: block; height: 100%; width: 0; border-radius: 999px; background: #3fb950; transition: width .6s cubic-bezier(0.22,1,0.36,1); }
+  .rc-weekly-sub { margin-top: 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .rc-weekly-sub #rcWeeklyUsed { font-weight: 700; color: var(--vscode-foreground); }
+  .rc-weekly-quota { color: var(--vscode-descriptionForeground); }
+  .rc-weekly-updated { font-size: 11px; color: var(--vscode-descriptionForeground); }
+  /* 每台设备明细 */
+  .rc-devusage { display: flex; flex-direction: column; gap: 4px; padding-top: 12px; border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,.15)); }
+  .rc-devusage-title { font-size: 11px; color: var(--vscode-descriptionForeground); margin-bottom: 4px; }
+  .rc-devrow { display: flex; flex-direction: column; gap: 6px; padding: 5px 0; }
+  .rc-devrow-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .rc-devrow-name { font-size: 12px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--vscode-foreground); }
+  .rc-devrow-pct { font-size: 13px; font-weight: 700; flex: none; font-variant-numeric: tabular-nums; }
+  .rc-devrow-bot { display: flex; align-items: center; gap: 10px; }
+  .rc-devrow-bar { flex: 1; height: 5px; border-radius: 999px; background: rgba(128,128,128,.18); overflow: hidden; }
+  .rc-devrow-bar > i { display: block; height: 100%; width: 0; border-radius: 999px; background: var(--vscode-charts-blue, #4c9df0); }
+  .rc-devrow-usd { font-size: 12px; font-weight: 600; flex: none; min-width: 54px; text-align: right; color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; }
+  @media (prefers-reduced-motion: reduce) {
+    .rc-weekly-bar > i, .rc-devrow-bar > i, .rc-input, .rc-btn-primary, .rc-icon-btn { transition: none; }
+  }
 </style>
 </head>
 <body>
@@ -2039,6 +2178,10 @@ class PanelProvider implements vscode.WebviewViewProvider {
     <div class="tab" data-tab="skills">
       <span class="tab-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
       <span>Skills</span>
+    </div>
+    <div class="tab" data-tab="usage">
+      <span class="tab-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="4" width="22" height="16" rx="2" ry="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg></span>
+      <span>额度</span>
     </div>
   </div>
   <div id="tab-sessions" class="tab-content active">
@@ -2075,6 +2218,54 @@ class PanelProvider implements vscode.WebviewViewProvider {
       </div>
     </div>
   </div>
+  <div id="tab-usage" class="tab-content">
+    <div class="rc-wrap">
+      <!-- 登录页 -->
+      <div id="rcLogin" class="rc-login" style="display:none">
+        <div class="rc-login-title">登录 reclaude.ai</div>
+        <div class="rc-login-sub">查看你的用量额度（花费 / tokens）</div>
+        <div id="rcLoginMsg" class="rc-msg" style="display:none"></div>
+        <input type="text" id="rcEmail" class="rc-input" placeholder="邮箱" autocomplete="off" spellcheck="false">
+        <input type="password" id="rcPassword" class="rc-input" placeholder="密码">
+        <button id="rcLoginBtn" class="rc-btn-primary">登录</button>
+        <div class="rc-hint">账号密码加密存于系统钥匙串（Windows 凭据管理器），仅用于向 reclaude.ai 请求你的用量；会话过期时自动重登，无需再手动操作。org_id 登录后自动获取，无需填写。</div>
+      </div>
+      <!-- 加载中 -->
+      <div id="rcLoading" class="rc-loading" style="display:none">正在获取用量…</div>
+      <!-- 出错 -->
+      <div id="rcError" class="rc-error" style="display:none">
+        <div id="rcErrorMsg" class="rc-msg rc-msg-err"></div>
+        <button id="rcRetryBtn" class="rc-btn-secondary">重试</button>
+        <button id="rcReloginBtn" class="rc-btn-link">重新登录</button>
+      </div>
+      <!-- 数据 -->
+      <div id="rcData" class="rc-data" style="display:none">
+        <div class="rc-head">
+          <select id="rcDevice" class="rc-device-select" aria-label="选择设备"></select>
+          <button class="rc-icon-btn" id="rcRefreshBtn" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></button>
+          <button class="rc-icon-btn" id="rcLogoutBtn" title="退出登录" aria-label="退出登录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></button>
+        </div>
+        <div class="rc-carpool">
+          <span class="rc-carpool-label">拼车</span>
+          <div class="rc-seg" id="rcCarpool" role="group" aria-label="拼车类型">
+            <button data-size="4">4人车</button>
+            <button data-size="2">双人车</button>
+          </div>
+          <span class="rc-carpool-hint" id="rcCarpoolHint"></span>
+        </div>
+        <div class="rc-weekly">
+          <div class="rc-weekly-head">
+            <span class="rc-weekly-label">本周额度 · 7 天</span>
+            <span class="rc-weekly-pct" id="rcWeeklyPct">0%</span>
+          </div>
+          <div class="rc-weekly-bar"><i id="rcWeeklyFill"></i></div>
+          <div class="rc-weekly-sub"><span id="rcWeeklyUsed">$0</span><span class="rc-weekly-quota"> / <span id="rcWeeklyQuota">$2000</span></span></div>
+          <div class="rc-devusage" id="rcDevUsage" style="display:none"></div>
+        </div>
+        <div class="rc-weekly-updated" id="rcHeroUpdated"></div>
+      </div>
+    </div>
+  </div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   // 内联 SVG 图标库（线性风格，stroke=currentColor 自适应主题明暗）
@@ -2106,6 +2297,10 @@ class PanelProvider implements vscode.WebviewViewProvider {
   const planOpen = {}; // fullSid -> boolean，刷新时保留计划展开状态
   let lastMsg = null;
   let currentTab = 'sessions'; // 当前选中 tab
+  let rcLoaded = false; // 额度 tab 是否已首次拉取
+  let rcPollTimer = null; // 额度 tab 的 5 分钟静默轮询（刷当前选中的设备/全部）
+  function rcStartPoll() { if (!rcPollTimer) rcPollTimer = setInterval(() => vscode.postMessage({ type: 'reclaudeRefresh' }), 300000); }
+  function rcStopPoll() { if (rcPollTimer) { clearInterval(rcPollTimer); rcPollTimer = null; } }
   let allSkills = []; // 所有 skills
   let filteredSkills = []; // 过滤后的 skills
   let translationsFile = ''; // 翻译缓存文件绝对路径（由扩展下发）
@@ -2132,6 +2327,17 @@ class PanelProvider implements vscode.WebviewViewProvider {
       if (tabName === 'skills' && allSkills.length === 0) {
         // 首次切换到 skills 时请求数据
         vscode.postMessage({ type: 'getSkills' });
+      }
+      if (tabName === 'usage') {
+        // 首次进入拉登录态/数据；再次进入时静默刷新一次。轮询由 renderReclaude 在拿到数据后开启
+        if (!rcLoaded) {
+          rcLoaded = true;
+          vscode.postMessage({ type: 'reclaudeGetState' });
+        } else {
+          vscode.postMessage({ type: 'reclaudeRefresh' });
+        }
+      } else {
+        rcStopPoll();
       }
     });
   });
@@ -2560,6 +2766,102 @@ class PanelProvider implements vscode.WebviewViewProvider {
     }
   });
 
+  // ================= 额度 tab =================
+  function rcEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  }
+  function rcShow(which) {
+    ['rcLogin','rcLoading','rcError','rcData'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = (id === which) ? '' : 'none';
+    });
+  }
+  function renderReclaude(state) {
+    if (!state) return;
+    // 只在额度 tab 且已有数据时轮询；登录/加载/出错时停
+    if (state.status === 'ok' && currentTab === 'usage') rcStartPoll(); else rcStopPoll();
+    if (state.status === 'loading') { rcShow('rcLoading'); return; }
+    if (state.status === 'needLogin') {
+      rcShow('rcLogin');
+      const msg = document.getElementById('rcLoginMsg');
+      if (state.message) { msg.textContent = state.message; msg.style.display = ''; }
+      else { msg.style.display = 'none'; }
+      if (state.email) document.getElementById('rcEmail').value = state.email;
+      const btn = document.getElementById('rcLoginBtn');
+      btn.disabled = false; btn.textContent = '登录';
+      return;
+    }
+    if (state.status === 'error') {
+      rcShow('rcError');
+      document.getElementById('rcErrorMsg').textContent = state.message || '出错了';
+      return;
+    }
+    if (state.status === 'ok') { rcShow('rcData'); renderUsage(state.vm); return; }
+  }
+  function renderUsage(vm) {
+    // 设备下拉
+    const dsel = document.getElementById('rcDevice');
+    const devs = vm.devices || [{ id: 0, label: '全部设备' }];
+    dsel.innerHTML = devs.map(d =>
+      '<option value="' + d.id + '">' + rcEsc(d.label) + '</option>'
+    ).join('');
+    dsel.value = String(vm.selectedDeviceId || 0);
+    // 拼车类型：高亮当前，提示单台上限
+    const size = vm.carpoolSize === 2 ? 2 : 4;
+    document.querySelectorAll('#rcCarpool button').forEach(b =>
+      b.classList.toggle('active', parseInt(b.getAttribute('data-size'), 10) === size));
+    document.getElementById('rcCarpoolHint').textContent = '单台上限 $' + (2000 / size);
+    // 周额度进度
+    const w = vm.weekly || { percent: 0, percentLabel: '0%', usedLabel: '$0', quotaLabel: '$2000' };
+    document.getElementById('rcWeeklyPct').textContent = w.percentLabel;
+    document.getElementById('rcWeeklyUsed').textContent = w.usedLabel;
+    document.getElementById('rcWeeklyQuota').textContent = w.quotaLabel;
+    const fill = document.getElementById('rcWeeklyFill');
+    // 有花费但占比极小时给一条可见的细缝，避免进度条看着是空的
+    const wpct = (w.percent || 0) > 0 ? Math.max(1.5, Math.min(100, w.percent)) : 0;
+    fill.style.width = wpct + '%';
+    fill.style.background = (w.percent >= 90) ? '#f85149' : (w.percent >= 70) ? '#d29922' : '#3fb950';
+    // 每台设备明细（仅「全部设备」时）：每台显示自己的周额度% + 花费，可点击切到单台
+    const box = document.getElementById('rcDevUsage');
+    const du = vm.deviceUsage || [];
+    if (du.length && (vm.selectedDeviceId || 0) === 0) {
+      box.innerHTML = '<div class="rc-devusage-title">每台设备 · 本账单周</div>' + du.map(d =>
+        '<div class="rc-devrow" title="' + rcEsc(d.name) + '">'
+        + '<div class="rc-devrow-top"><span class="rc-devrow-name">' + rcEsc(d.name) + '</span><span class="rc-devrow-pct">' + rcEsc(d.percentLabel) + '</span></div>'
+        + '<div class="rc-devrow-bot"><span class="rc-devrow-bar"><i style="width:' + (d.barPct || 0) + '%"></i></span><span class="rc-devrow-usd">' + rcEsc(d.usd) + '</span></div>'
+        + '</div>'
+      ).join('');
+      box.style.display = '';
+    } else {
+      box.innerHTML = '';
+      box.style.display = 'none';
+    }
+    document.getElementById('rcHeroUpdated').textContent = '更新于 ' + vm.updatedAt + (vm.resetLabel ? ' · ' + vm.resetLabel : '');
+  }
+  function rcDoLogin() {
+    const email = document.getElementById('rcEmail').value.trim();
+    const password = document.getElementById('rcPassword').value;
+    const btn = document.getElementById('rcLoginBtn');
+    btn.disabled = true; btn.textContent = '登录中…';
+    vscode.postMessage({ type: 'reclaudeLogin', email, password });
+  }
+  document.getElementById('rcLoginBtn').addEventListener('click', rcDoLogin);
+  document.getElementById('rcPassword').addEventListener('keydown', e => { if (e.key === 'Enter') rcDoLogin(); });
+  document.getElementById('rcEmail').addEventListener('keydown', e => { if (e.key === 'Enter') document.getElementById('rcPassword').focus(); });
+  document.getElementById('rcDevice').addEventListener('change', e => {
+    vscode.postMessage({ type: 'reclaudeSetDevice', deviceId: parseInt(e.target.value, 10) || 0 });
+  });
+  // 切换拼车类型
+  document.getElementById('rcCarpool').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-size]');
+    if (!btn) return;
+    vscode.postMessage({ type: 'reclaudeSetCarpool', size: parseInt(btn.getAttribute('data-size'), 10) || 4 });
+  });
+  document.getElementById('rcRefreshBtn').addEventListener('click', () => vscode.postMessage({ type: 'reclaudeRefresh' }));
+  document.getElementById('rcLogoutBtn').addEventListener('click', () => vscode.postMessage({ type: 'reclaudeLogout' }));
+  document.getElementById('rcRetryBtn').addEventListener('click', () => vscode.postMessage({ type: 'reclaudeRefresh' }));
+  document.getElementById('rcReloginBtn').addEventListener('click', () => vscode.postMessage({ type: 'reclaudeLogout' }));
+
   window.addEventListener('message', e => {
     if (e.data.type === 'skillsData') {
       allSkills = e.data.skills || [];
@@ -2585,6 +2887,8 @@ class PanelProvider implements vscode.WebviewViewProvider {
       renderNav();
       applySkillFilter(); // 保留当前搜索词，自动刷新时不丢过滤
       renderSkills();
+    } else if (e.data.type === 'reclaudeState') {
+      renderReclaude(e.data.state);
     } else {
       render(e.data);
     }
@@ -2876,6 +3180,8 @@ export function activate(context: vscode.ExtensionContext): void {
   customTags = storage.get<string[]>('customTags', []);
   tagMembers = storage.get<Record<string, string[]>>('tagMembers', {});
   customMembers = storage.get<string[]>('customMembers', []);
+
+  reclaudeSession = new ReclaudeSession(context.secrets, context.globalState);
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'claudeContextMonitor.openPanel'; // 点击打开活动栏会话面板
